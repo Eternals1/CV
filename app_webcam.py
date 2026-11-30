@@ -1,5 +1,7 @@
 """Real-time ASL Alphabet Translator — Desktop OpenCV Webcam Application.
 
+Supports physical webcams AND virtual cameras (e2eSoft iVCam, DroidCam, OBS).
+
 Usage:
     python app_webcam.py                        # Live webcam (default: MediaPipe + MLP)
     python app_webcam.py --model mobilenet      # Start with MobileNetV3-Small (ROI box)
@@ -20,7 +22,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -30,15 +32,37 @@ from src.landmarks import draw_hand_skeleton
 from src.stabilizer import PredictionStabilizer
 
 
-def get_roi_box(frame_w: int, frame_h: int, box_ratio: float = 0.56):
-    """Return square ROI guide box (x1, y1, x2, y2) placed cleanly on the right side of mirrored view."""
+def open_camera_robust(preferred_idx: int = 0) -> Tuple[Optional[cv2.VideoCapture], int, str]:
+    """Open webcam robustly across DirectShow, MSMF, and fallback indices (iVCam-friendly)."""
+    candidate_indices = [preferred_idx] + [i for i in range(4) if i != preferred_idx]
+    backends = [("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF), ("ANY", cv2.CAP_ANY)]
+
+    for idx in candidate_indices:
+        for bname, backend in backends:
+            cap = cv2.VideoCapture(idx, backend)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            # Warm up a few reads (virtual cameras like iVCam sometimes need 1-3 reads)
+            ok = False
+            for _ in range(5):
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    return cap, idx, bname
+                time.sleep(0.05)
+            cap.release()
+
+    return None, -1, ""
+
+
+def get_roi_box(frame_w: int, frame_h: int, box_ratio: float = 0.52):
+    """Return square ROI guide box (x1, y1, x2, y2) placed cleanly on the right side."""
     side = int(min(frame_w, frame_h) * box_ratio)
-    x2 = frame_w - 40
-    x1 = max(20, x2 - side)
-    y1 = max(70, (frame_h - side) // 2)
+    x2 = frame_w - 36
+    x1 = max(290, x2 - side)
+    y1 = max(72, (frame_h - side) // 2)
     y2 = min(frame_h - 110, y1 + side)
-    # Keep square
-    side = min(x2 - x1, y2 - y1)
+    side = max(120, min(x2 - x1, y2 - y1))
     x1 = x2 - side
     y2 = y1 + side
     return x1, y1, x2, y2
@@ -59,7 +83,7 @@ def draw_hud(
     # Top header bar
     cv2.rectangle(overlay, (0, 0), (w, 56), (18, 24, 38), -1)
     # Left prediction card
-    cv2.rectangle(overlay, (14, 70), (270, 310), (18, 24, 38), -1)
+    cv2.rectangle(overlay, (14, 70), (270, 314), (18, 24, 38), -1)
     # Bottom word composer bar
     cv2.rectangle(overlay, (0, h - 98), (w, h), (18, 24, 38), -1)
     cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0, canvas)
@@ -73,8 +97,8 @@ def draw_hud(
     cv2.putText(canvas, "ASL Alphabet Translator", (16, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
     cv2.putText(canvas, model_title, (16, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (147, 197, 253), 1, cv2.LINE_AA)
 
-    perf_txt = f"FPS: {fps:4.1f} | {pred.latency_ms:4.1f} ms | InputFlip: {'ON' if flip_input else 'OFF'}"
-    cv2.putText(canvas, perf_txt, (w - 380, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (167, 243, 208), 1, cv2.LINE_AA)
+    perf_txt = f"FPS: {fps:4.1f} | {pred.latency_ms:4.1f} ms | Selfie: {'ON' if flip_input else 'OFF'}"
+    cv2.putText(canvas, perf_txt, (max(320, w - 375), 34), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (167, 243, 208), 1, cv2.LINE_AA)
 
     # Main predicted letter
     lbl_color = (160, 174, 192) if pred.label == "nothing" else (74, 222, 128)
@@ -112,7 +136,7 @@ def draw_hud(
     # Top-3 predictions
     cv2.putText(canvas, "Top-3 Kandidat:", (28, 248), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 190, 210), 1, cv2.LINE_AA)
     for idx, (c_lbl, c_prob) in enumerate(pred.top3[:3]):
-        y_row = 266 + idx * 17
+        y_row = 268 + idx * 18
         cv2.putText(
             canvas,
             f"{idx+1}. {c_lbl:<7s} {c_prob*100:5.1f}%",
@@ -145,7 +169,7 @@ def draw_hud(
     txt_col = (255, 255, 255) if stab_state.text else (130, 140, 160)
     cv2.putText(canvas, display_text + ("_" if stab_state.text else ""), (16, h - 38), cv2.FONT_HERSHEY_SIMPLEX, 0.92, txt_col, 2, cv2.LINE_AA)
 
-    help_bar = "[M] Ganti Model  |  [F] Flip Input  |  [C] Hapus Teks  |  [+/-] Frame N  |  [Q] Keluar"
+    help_bar = "[M] Ganti Model  |  [F] Flip Tangan  |  [C] Hapus Teks  |  [+/-] Frame N  |  [Q] Keluar"
     cv2.putText(canvas, help_bar, (16, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (170, 180, 200), 1, cv2.LINE_AA)
 
     return canvas
@@ -190,35 +214,49 @@ def run_webcam(camera_idx: int, initial_model: str, frames_n: int, tau: Optional
     effective_tau = tau if tau is not None else engine.recommended_tau(active_model)
     stabilizer = PredictionStabilizer(required_frames=frames_n, confidence_threshold=effective_tau)
 
-    cap = cv2.VideoCapture(camera_idx, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(camera_idx)
-    if not cap.isOpened():
-        print(f"Error: Could not open webcam index {camera_idx}.")
+    cap, used_idx, used_backend = open_camera_robust(camera_idx)
+    if cap is None:
+        print(
+            "Error: Tidak dapat membuka kamera (indeks 0..3).\n"
+            "Pastikan iVCam / webcam aktif dan tidak sedang dikunci aplikasi lain."
+        )
         engine.close()
         sys.exit(1)
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
-
     # Preview is mirrored naturally (selfie view). In the Kaggle ASL Alphabet dataset,
     # images were recorded in selfie orientation (thumb points right for letter 'L',
-    # MediaPipe handedness ~93% "Right"), so selfie_mode=True matches a right-handed user
+    # MediaPipe handedness ~93% "Right"), so flip_model_input=True matches a right-handed user
     # out of the box. Press [F] to toggle for left-hand / unmirrored camera input.
     flip_model_input = True
     fps_smooth = 0.0
     prev_time = time.perf_counter()
     start_time = prev_time
+    consecutive_failures = 0
 
     win_name = "ASL Alphabet Translator (USU Computer Vision)"
-    print(f"Webcam started (camera={camera_idx}, model={active_model}, N={frames_n}, tau={effective_tau:.2f})")
-    print("Press M to switch model, F to toggle flip, C to clear text, Q to quit.")
+    print(
+        f"Webcam aktif! camera_idx={used_idx} ({used_backend}) | model={active_model} | "
+        f"N={frames_n} | tau={effective_tau:.2f}"
+    )
+    print("Tekan M ganti model, F flip tangan kiri/kanan, C hapus teks, Q keluar.")
 
     try:
         while True:
             ok, raw_frame = cap.read()
-            if not ok:
-                break
+            if not ok or raw_frame is None:
+                consecutive_failures += 1
+                if consecutive_failures > 40:
+                    print("Kamera terputus terlalu lama. Menutup aplikasi.")
+                    break
+                time.sleep(0.03)
+                continue
+            consecutive_failures = 0
+
+            # Scale display cleanly to >= 900px width so HUD never overlaps on 640x480 iVCam
+            rh, rw = raw_frame.shape[:2]
+            if rw < 900:
+                scale = 960.0 / rw
+                raw_frame = cv2.resize(raw_frame, (960, int(rh * scale)), interpolation=cv2.INTER_LINEAR)
 
             now = time.perf_counter()
             inst_fps = 1.0 / max(now - prev_time, 1e-6)
@@ -226,7 +264,6 @@ def run_webcam(camera_idx: int, initial_model: str, frames_n: int, tau: Optional
             prev_time = now
             ts_ms = int((now - start_time) * 1000)
 
-            # Mirrored display canvas for intuitive user interaction
             display = cv2.flip(raw_frame, 1)
             h, w = display.shape[:2]
             roi_box = get_roi_box(w, h)
@@ -236,12 +273,10 @@ def run_webcam(camera_idx: int, initial_model: str, frames_n: int, tau: Optional
                 model_rgb = cv2.cvtColor(model_bgr, cv2.COLOR_BGR2RGB)
                 pred = engine.predict_mlp_rgb(model_rgb, timestamp_ms=ts_ms)
                 if pred.hand_detected and pred.landmarks_2d is not None:
-                    # If model received unmirrored raw_frame, mirror landmark x to align with mirrored display
                     draw_hand_skeleton(display, pred.landmarks_2d, mirror_x=(not flip_model_input))
             else:
                 x1, y1, x2, y2 = roi_box
                 roi_display = display[y1:y2, x1:x2]
-                # Unmirror ROI back to camera orientation unless flip_model_input is ON (Section 5.5)
                 roi_for_model = roi_display if flip_model_input else cv2.flip(roi_display, 1)
                 roi_rgb = cv2.cvtColor(roi_for_model, cv2.COLOR_BGR2RGB)
                 pred = engine.predict_mobilenet_rgb(roi_rgb)

@@ -7,9 +7,9 @@ if not exist ".venv\Scripts\python.exe" (
     call setup.bat
 )
 echo ============================================================
-echo   ASL Alphabet Translator - Lightweight Web App
-echo   Buka di browser: http://127.0.0.1:8000
+echo   ASL Alphabet Translator - Lightweight Web App (iVCam Ready)
+echo   Buka di browser: http://localhost:8000
 echo ============================================================
-start "" "http://127.0.0.1:8000"
+start "" "http://localhost:8000"
 ".venv\Scripts\python.exe" app_web.py
 pause

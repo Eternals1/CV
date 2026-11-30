@@ -1,13 +1,20 @@
-"""Lightweight Web Application for ASL Alphabet Translator (FastAPI + Browser Webcam + Image Upload + Results Dashboard).
+"""Lightweight Web Application for ASL Alphabet Translator.
+
+Supports:
+1. Server-side OpenCV Camera Stream (works natively with e2eSoft iVCam, DroidCam, OBS, USB webcams!)
+2. Browser WebRTC Webcam with explicit Camera Selector dropdown
+3. Image Upload (side-by-side comparison of MediaPipe+MLP vs MobileNetV3-Small)
+4. Evaluation Metrics & Charts Dashboard
 
 Usage:
     python app_web.py
-Then open http://127.0.0.1:8000 in your browser.
+Then open http://localhost:8000 in your browser.
 """
 
 import base64
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -15,10 +22,12 @@ import cv2
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 from src.config import RESULTS_DIR
 from src.inference import ASLTranslatorEngine
+from src.landmarks import draw_hand_skeleton
+from src.stabilizer import PredictionStabilizer
 
 app = FastAPI(title="ASL Alphabet Translator — MediaPipe+MLP vs MobileNetV3-Small")
 
@@ -54,6 +63,208 @@ def serialize_pred(pred) -> dict:
     }
 
 
+class ServerCameraManager:
+    """Reads local/virtual camera (e.g., e2eSoft iVCam) via OpenCV DirectShow and streams MJPEG."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._jpeg: Optional[bytes] = None
+        self.camera_index: int = 0
+        self.active_model: str = "mediapipe_mlp"
+        self.flip_input: bool = True
+        self.stabilizer = PredictionStabilizer(required_frames=6, confidence_threshold=0.65)
+        self.last_state: dict = {
+            "running": False,
+            "error": None,
+            "label": "—",
+            "confidence": 0.0,
+            "top3": [],
+            "hand_detected": False,
+            "latency_ms": 0.0,
+            "fps": 0.0,
+            "progress": 0.0,
+            "streak": 0,
+            "required_frames": 6,
+            "text": "",
+        }
+
+    def start(self, camera_index: int = 0) -> dict:
+        with self._lock:
+            if self._running:
+                return {"ok": True, "camera_index": self.camera_index}
+            self.camera_index = int(camera_index)
+            self._running = True
+            self.last_state["error"] = None
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        # Wait briefly to see if camera opened cleanly
+        for _ in range(30):
+            if self._jpeg is not None or self.last_state.get("error"):
+                break
+            time.sleep(0.1)
+        if self.last_state.get("error"):
+            return {"ok": False, "error": self.last_state["error"]}
+        return {"ok": True, "camera_index": self.camera_index}
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            self._jpeg = None
+            self.last_state["running"] = False
+
+    def configure(
+        self,
+        model: Optional[str] = None,
+        flip: Optional[bool] = None,
+        required_frames: Optional[int] = None,
+        tau: Optional[float] = None,
+        action: Optional[str] = None,
+    ) -> dict:
+        with self._lock:
+            if model in ("mediapipe_mlp", "mobilenet"):
+                self.active_model = model
+            if flip is not None:
+                self.flip_input = bool(flip)
+            if required_frames is not None:
+                self.stabilizer.required_frames = max(2, min(25, int(required_frames)))
+            if tau is not None:
+                self.stabilizer.confidence_threshold = max(0.3, min(0.99, float(tau)))
+            if action == "clear":
+                self.stabilizer.clear_text()
+            elif action == "space":
+                self.stabilizer.add_space()
+            elif action == "backspace":
+                self.stabilizer.backspace()
+            self.last_state["text"] = self.stabilizer.text
+            self.last_state["required_frames"] = self.stabilizer.required_frames
+            return dict(self.last_state)
+
+    def get_jpeg(self) -> Optional[bytes]:
+        with self._lock:
+            return self._jpeg
+
+    def get_state(self) -> dict:
+        with self._lock:
+            return dict(self.last_state)
+
+    def _open_cap(self) -> Optional[cv2.VideoCapture]:
+        candidates = [self.camera_index] + [i for i in range(4) if i != self.camera_index]
+        for idx in candidates:
+            for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY):
+                cap = cv2.VideoCapture(idx, backend)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                for _ in range(5):
+                    ok, f = cap.read()
+                    if ok and f is not None and f.size > 0:
+                        self.camera_index = idx
+                        return cap
+                    time.sleep(0.05)
+                cap.release()
+        return None
+
+    def _loop(self) -> None:
+        cap = self._open_cap()
+        if cap is None:
+            with self._lock:
+                self._running = False
+                self.last_state["running"] = False
+                self.last_state["error"] = (
+                    "Tidak ada kamera OpenCV yang bisa dibuka (indeks 0..3). "
+                    "Pastikan aplikasi iVCam PC aktif dan terhubung ke HP, lalu coba lagi."
+                )
+            return
+
+        eng = get_engine()
+        fps_smooth = 0.0
+        prev_t = time.perf_counter()
+
+        with self._lock:
+            self.last_state["running"] = True
+            self.last_state["error"] = None
+
+        try:
+            while self._running:
+                ok, raw = cap.read()
+                if not ok or raw is None:
+                    time.sleep(0.03)
+                    continue
+
+                now = time.perf_counter()
+                inst_fps = 1.0 / max(now - prev_t, 1e-6)
+                fps_smooth = inst_fps if fps_smooth == 0 else (0.85 * fps_smooth + 0.15 * inst_fps)
+                prev_t = now
+
+                display = cv2.flip(raw, 1)
+                h, w = display.shape[:2]
+                side = int(min(h, w) * 0.62)
+                x1 = (w - side) // 2
+                y1 = (h - side) // 2
+                x2, y2 = x1 + side, y1 + side
+
+                with self._lock:
+                    model_name = self.active_model
+                    flip_inp = self.flip_input
+
+                with _ENGINE_LOCK:
+                    if model_name == "mobilenet" and eng.has_mobilenet:
+                        roi_disp = display[y1:y2, x1:x2]
+                        roi_for_model = roi_disp if flip_inp else cv2.flip(roi_disp, 1)
+                        pred = eng.predict_mobilenet_rgb(cv2.cvtColor(roi_for_model, cv2.COLOR_BGR2RGB))
+                        cv2.rectangle(display, (x1, y1), (x2, y2), (16, 185, 129), 3)
+                        cv2.putText(
+                            display,
+                            "Posisikan tangan di kotak ROI",
+                            (x1, max(24, y1 - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            (167, 243, 208),
+                            2,
+                            cv2.LINE_AA,
+                        )
+                    else:
+                        model_bgr = display if flip_inp else raw
+                        pred = eng.predict_mlp_rgb(cv2.cvtColor(model_bgr, cv2.COLOR_BGR2RGB))
+                        if pred.hand_detected and pred.landmarks_2d is not None:
+                            draw_hand_skeleton(display, pred.landmarks_2d, mirror_x=(not flip_inp))
+
+                with self._lock:
+                    stab_st = self.stabilizer.update(pred.label, pred.confidence)
+                    ok_enc, buf = cv2.imencode(".jpg", display, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    if ok_enc:
+                        self._jpeg = buf.tobytes()
+                    self.last_state = {
+                        "running": True,
+                        "error": None,
+                        "camera_index": self.camera_index,
+                        "model": pred.model_name,
+                        "label": pred.label,
+                        "confidence": round(float(pred.confidence), 4),
+                        "top3": [{"label": l, "prob": round(float(p), 4)} for l, p in pred.top3],
+                        "hand_detected": bool(pred.hand_detected),
+                        "latency_ms": round(float(pred.latency_ms), 2),
+                        "fps": round(fps_smooth, 1),
+                        "progress": round(float(stab_st.progress), 3),
+                        "streak": stab_st.streak,
+                        "required_frames": stab_st.required_frames,
+                        "text": stab_st.text,
+                    }
+        finally:
+            cap.release()
+            with self._lock:
+                self._running = False
+                self.last_state["running"] = False
+
+
+_SERVER_CAM = ServerCameraManager()
+
+
 @app.on_event("startup")
 def _startup() -> None:
     get_engine()
@@ -62,6 +273,7 @@ def _startup() -> None:
 @app.on_event("shutdown")
 def _shutdown() -> None:
     global _ENGINE
+    _SERVER_CAM.stop()
     if _ENGINE is not None:
         _ENGINE.close()
         _ENGINE = None
@@ -83,6 +295,47 @@ def api_status():
         "recommended_tau_mobilenet": eng.recommended_tau("mobilenet"),
         "evaluation": eval_summary,
     }
+
+
+@app.post("/api/server_cam/start")
+def api_server_cam_start(payload: dict = None):
+    idx = int((payload or {}).get("camera_index", 0))
+    return JSONResponse(_SERVER_CAM.start(camera_index=idx))
+
+
+@app.post("/api/server_cam/stop")
+def api_server_cam_stop():
+    _SERVER_CAM.stop()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/server_cam/config")
+def api_server_cam_config(payload: dict):
+    st = _SERVER_CAM.configure(
+        model=payload.get("model"),
+        flip=payload.get("flip"),
+        required_frames=payload.get("required_frames"),
+        tau=payload.get("tau"),
+        action=payload.get("action"),
+    )
+    return JSONResponse(st)
+
+
+@app.get("/api/server_cam/state")
+def api_server_cam_state():
+    return JSONResponse(_SERVER_CAM.get_state())
+
+
+@app.get("/api/server_cam/stream")
+def api_server_cam_stream():
+    def gen():
+        while _SERVER_CAM.get_state().get("running"):
+            jpg = _SERVER_CAM.get_jpeg()
+            if jpg is not None:
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+            time.sleep(0.03)
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.post("/api/predict")
@@ -139,7 +392,6 @@ async def api_predict_frame(payload: dict):
     eng = get_engine()
     with _ENGINE_LOCK:
         if model == "mobilenet":
-            # Crop center-right ROI matching the guide box overlay
             h, w = rgb.shape[:2]
             side = int(min(h, w) * 0.65)
             x1 = (w - side) // 2
@@ -200,11 +452,12 @@ HTML_PAGE = """<!DOCTYPE html>
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
     }
     .video-wrap {
-      position: relative; width: 100%; aspect-ratio: 16/10; background: #020617;
+      position: relative; width: 100%; aspect-ratio: 4/3; background: #020617;
       border-radius: 10px; overflow: hidden; border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
     }
-    video, canvas.overlay {
-      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    video, canvas.overlay, img.server-stream {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
     }
     video.mirrored { transform: scaleX(-1); }
     .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
@@ -254,9 +507,9 @@ HTML_PAGE = """<!DOCTYPE html>
     <p>Perbandingan MediaPipe Hands + MLP vs MobileNetV3-Small — Proyek Computer Vision USU</p>
   </div>
   <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('webcam')">Webcam Real-Time</button>
-    <button class="tab-btn" onclick="switchTab('upload')">Uji Gambar (Side-by-Side)</button>
-    <button class="tab-btn" onclick="switchTab('results')">Hasil Evaluasi & Grafik</button>
+    <button class="tab-btn active" onclick="switchTab('webcam', this)">Webcam Real-Time</button>
+    <button class="tab-btn" onclick="switchTab('upload', this)">Uji Gambar (Side-by-Side)</button>
+    <button class="tab-btn" onclick="switchTab('results', this)">Hasil Evaluasi & Grafik</button>
   </div>
 </header>
 
@@ -266,36 +519,46 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="grid">
       <div class="card">
         <div class="video-wrap">
-          <video id="webcam" class="mirrored" autoplay playsinline muted></video>
-          <canvas id="overlay" class="overlay"></canvas>
+          <span id="camPlaceholder" class="muted">Klik "Mulai Kamera iVCam / OpenCV" (rekomendasi) atau "Webcam Browser"</span>
+          <img id="serverStream" class="server-stream" style="display:none;" />
+          <video id="webcam" class="mirrored" autoplay playsinline muted style="display:none;"></video>
+          <canvas id="overlay" class="overlay" style="display:none;"></canvas>
         </div>
+
         <div class="controls">
-          <button id="btnStart" class="btn green" onclick="startWebcam()">Mulai Webcam</button>
-          <button id="btnStop" class="btn danger" onclick="stopWebcam()" style="display:none;">Berhenti</button>
-          <select id="modelSelect" onchange="onModelChange()">
+          <button id="btnStartServer" class="btn green" onclick="startServerCam()">Mulai Kamera iVCam / OpenCV</button>
+          <button id="btnStartBrowser" class="btn secondary" onclick="startBrowserCam()">Webcam Browser</button>
+          <button id="btnStop" class="btn danger" onclick="stopAllCams()" style="display:none;">Berhenti</button>
+          <select id="browserCamSelect" style="display:none;"></select>
+        </div>
+
+        <div class="controls">
+          <select id="modelSelect" onchange="syncConfig()">
             <option value="mediapipe_mlp">Model Utama: MediaPipe Hands + MLP</option>
             <option value="mobilenet">Model Pembanding: MobileNetV3-Small (ROI)</option>
           </select>
-          <label class="muted"><input type="checkbox" id="flipInput" checked /> Mode Selfie / Tangan Kanan (uncheck untuk Tangan Kiri)</label>
+          <label class="muted"><input type="checkbox" id="flipInput" checked onchange="syncConfig()" /> Mode Selfie / Tangan Kanan (uncheck: Tangan Kiri)</label>
         </div>
+
         <div class="controls">
           <span class="muted">Frame stabil (N): <b id="nVal">6</b></span>
-          <input type="range" id="nRange" min="2" max="15" value="6" oninput="document.getElementById('nVal').textContent=this.value" />
-          <span class="muted">Confidence (τ): <b id="tauVal">0.70</b></span>
-          <input type="range" id="tauRange" min="0.5" max="0.95" step="0.05" value="0.70" oninput="document.getElementById('tauVal').textContent=parseFloat(this.value).toFixed(2)" />
+          <input type="range" id="nRange" min="2" max="15" value="6" oninput="document.getElementById('nVal').textContent=this.value; syncConfig();" />
+          <span class="muted">Confidence (τ): <b id="tauVal">0.65</b></span>
+          <input type="range" id="tauRange" min="0.4" max="0.95" step="0.05" value="0.65" oninput="document.getElementById('tauVal').textContent=parseFloat(this.value).toFixed(2); syncConfig();" />
         </div>
+
         <div class="text-output" id="wordOutput"><span class="muted" style="font-size:1rem;font-weight:400;letter-spacing:0;">Hasil penyusunan kata muncul di sini...</span></div>
         <div class="controls">
-          <button class="btn secondary" onclick="addSpace()">+ Spasi</button>
-          <button class="btn secondary" onclick="doBackspace()">⌫ Hapus 1 Huruf</button>
-          <button class="btn secondary" onclick="clearWord()">🗑 Bersihkan Teks</button>
+          <button class="btn secondary" onclick="textAction('space')">+ Spasi</button>
+          <button class="btn secondary" onclick="textAction('backspace')">⌫ Hapus 1 Huruf</button>
+          <button class="btn secondary" onclick="textAction('clear')">🗑 Bersihkan Teks</button>
         </div>
       </div>
 
       <div class="card">
         <div class="muted">PREDIKSI SAAT INI</div>
         <div id="predLabel" class="big-letter nothing">—</div>
-        <div id="predMeta" class="muted">Menunggu webcam...</div>
+        <div id="predMeta" class="muted">Menunggu kamera...</div>
 
         <div style="margin-top:14px;" class="muted">PROGRES STABILISASI</div>
         <div class="bar-bg"><div id="stabBar" class="bar-fill"></div></div>
@@ -304,11 +567,10 @@ HTML_PAGE = """<!DOCTYPE html>
         <div id="top3Box" style="margin-top:6px;"></div>
 
         <div style="margin-top:18px; padding-top:12px; border-top:1px solid var(--border);" class="muted">
-          <b>Tips penggunaan:</b><br/>
-          • Tahan pose huruf stabil hingga bar biru penuh untuk menambahkan huruf.<br/>
-          • Turunkan tangan (<code>nothing</code>) sejenak untuk mengetik huruf kembar (mis. <b>L-L</b> pada HELLO).<br/>
-          • Jika tangan kiri/kanan terbalik terhadap dataset, centang <b>Flip Input</b>.<br/>
-          • Untuk demo desktop super mulus (≥30 FPS), jalankan juga <code>run_webcam.bat</code>.
+          <b>Tips pengguna iVCam / kamera virtual:</b><br/>
+          • Gunakan tombol hijau <b>Mulai Kamera iVCam / OpenCV</b> — membaca <code>e2eSoft iVCam</code> langsung lewat DirectShow tanpa terblokir browser.<br/>
+          • Pastikan aplikasi iVCam di HP sudah tersambung ke iVCam PC (tidak lagi layar tunggu).<br/>
+          • Turunkan tangan (<code>nothing</code>) sejenak untuk mengetik huruf kembar (mis. <b>L-L</b>).
         </div>
       </div>
     </div>
@@ -355,8 +617,9 @@ const HAND_CONNECTIONS = [
   [13,17],[17,18],[18,19],[19,20],[0,17]
 ];
 
+let mode = null; // 'server' | 'browser' | null
 let stream = null;
-let running = false;
+let serverPollTimer = null;
 let busy = false;
 let capCanvas = document.createElement('canvas');
 let composedText = "";
@@ -364,65 +627,202 @@ let candidate = null;
 let streak = 0;
 let lastCommitted = null;
 
-function switchTab(name) {
+function switchTab(name, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
-  event.target.classList.add('active');
+  if (btn) btn.classList.add('active');
 }
 
-function renderText() {
+function renderText(txt) {
   const el = document.getElementById('wordOutput');
-  if (!composedText) {
+  if (!txt) {
     el.innerHTML = '<span class="muted" style="font-size:1rem;font-weight:400;letter-spacing:0;">Hasil penyusunan kata muncul di sini...</span>';
   } else {
-    el.textContent = composedText + "_";
+    el.textContent = txt + "_";
   }
 }
-function addSpace() { composedText += " "; renderText(); }
-function doBackspace() { composedText = composedText.slice(0, -1); renderText(); }
-function clearWord() { composedText = ""; lastCommitted = null; renderText(); }
-function onModelChange() { candidate = null; streak = 0; }
 
-function updateStabilizer(label, conf) {
-  const N = parseInt(document.getElementById('nRange').value, 10);
-  const tau = parseFloat(document.getElementById('tauRange').value);
+async function textAction(act) {
+  if (mode === 'server') {
+    const resp = await fetch('/api/server_cam/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: act })
+    });
+    if (resp.ok) {
+      const st = await resp.json();
+      renderText(st.text);
+    }
+  } else {
+    if (act === 'space') composedText += " ";
+    else if (act === 'backspace') composedText = composedText.slice(0, -1);
+    else if (act === 'clear') { composedText = ""; lastCommitted = null; }
+    renderText(composedText);
+  }
+}
 
-  if (conf < tau) {
-    candidate = null; streak = 0;
-    document.getElementById('stabBar').style.width = '0%';
+async function syncConfig() {
+  candidate = null; streak = 0;
+  if (mode === 'server') {
+    await fetch('/api/server_cam/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: document.getElementById('modelSelect').value,
+        flip: document.getElementById('flipInput').checked,
+        required_frames: parseInt(document.getElementById('nRange').value, 10),
+        tau: parseFloat(document.getElementById('tauRange').value)
+      })
+    });
+  }
+}
+
+function updatePredUI(data, progressPct) {
+  const lblEl = document.getElementById('predLabel');
+  lblEl.textContent = data.label || '—';
+  lblEl.className = 'big-letter' + (data.label === 'nothing' || data.label === '—' ? ' nothing' : '');
+  const fpsTxt = data.fps ? ` | ${data.fps} FPS` : '';
+  document.getElementById('predMeta').textContent =
+    `Confidence: ${((data.confidence || 0) * 100).toFixed(1)}% | Latency: ${data.latency_ms || 0} ms${fpsTxt}`;
+  document.getElementById('stabBar').style.width = `${Math.min(100, progressPct)}%`;
+  if (data.top3) {
+    document.getElementById('top3Box').innerHTML = data.top3
+      .map((t, i) => `<div class="top3-row"><span>${i+1}. <b>${t.label}</b></span><span>${(t.prob*100).toFixed(1)}%</span></div>`)
+      .join('');
+  }
+}
+
+async function startServerCam() {
+  await stopAllCams();
+  document.getElementById('predMeta').textContent = 'Menghubungkan ke kamera iVCam / OpenCV...';
+  const resp = await fetch('/api/server_cam/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ camera_index: 0 })
+  });
+  const res = await resp.json();
+  if (!res.ok) {
+    alert(res.error || 'Gagal membuka kamera OpenCV.');
+    document.getElementById('predMeta').textContent = 'Gagal membuka kamera.';
     return;
   }
+  mode = 'server';
+  await syncConfig();
+  document.getElementById('camPlaceholder').style.display = 'none';
+  const img = document.getElementById('serverStream');
+  img.src = '/api/server_cam/stream?t=' + Date.now();
+  img.style.display = 'block';
+  document.getElementById('btnStartServer').style.display = 'none';
+  document.getElementById('btnStartBrowser').style.display = 'none';
+  document.getElementById('btnStop').style.display = 'inline-block';
+
+  serverPollTimer = setInterval(async () => {
+    if (mode !== 'server') return;
+    try {
+      const r = await fetch('/api/server_cam/state');
+      if (r.ok) {
+        const st = await r.json();
+        updatePredUI(st, (st.progress || 0) * 100);
+        renderText(st.text);
+      }
+    } catch (e) {}
+  }, 150);
+}
+
+async function startBrowserCam() {
+  await stopAllCams();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('Browser tidak mendukung webcam API. Gunakan tombol hijau "Mulai Kamera iVCam / OpenCV".');
+    return;
+  }
+  try {
+    const sel = document.getElementById('browserCamSelect');
+    const devId = sel.value;
+    const constraints = devId
+      ? { video: { deviceId: { exact: devId } }, audio: false }
+      : { video: true, audio: false };
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+    // Populate camera list so user can switch to e2eSoft iVCam if multiple cameras exist
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === 'videoinput');
+    if (cams.length > 0) {
+      sel.innerHTML = cams.map((c, idx) => `<option value="${c.deviceId}">${c.label || 'Kamera ' + (idx+1)}</option>`).join('');
+      const activeTrack = stream.getVideoTracks()[0];
+      if (activeTrack && activeTrack.getSettings().deviceId) {
+        sel.value = activeTrack.getSettings().deviceId;
+      }
+      sel.style.display = 'inline-block';
+      sel.onchange = () => startBrowserCam();
+    }
+
+    mode = 'browser';
+    document.getElementById('camPlaceholder').style.display = 'none';
+    const vid = document.getElementById('webcam');
+    vid.srcObject = stream;
+    vid.style.display = 'block';
+    document.getElementById('overlay').style.display = 'block';
+    document.getElementById('btnStartServer').style.display = 'none';
+    document.getElementById('btnStartBrowser').style.display = 'none';
+    document.getElementById('btnStop').style.display = 'inline-block';
+    loopBrowserWebcam();
+  } catch (err) {
+    alert('Webcam browser gagal (' + err.name + ': ' + err.message + ').\\n\\nSilakan klik tombol hijau "Mulai Kamera iVCam / OpenCV" sebagai gantinya!');
+  }
+}
+
+async function stopAllCams() {
+  if (mode === 'server') {
+    if (serverPollTimer) { clearInterval(serverPollTimer); serverPollTimer = null; }
+    await fetch('/api/server_cam/stop', { method: 'POST' }).catch(() => {});
+    const img = document.getElementById('serverStream');
+    img.src = '';
+    img.style.display = 'none';
+  }
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null;
+  }
+  mode = null;
+  document.getElementById('webcam').style.display = 'none';
+  document.getElementById('overlay').style.display = 'none';
+  document.getElementById('camPlaceholder').style.display = 'inline';
+  document.getElementById('btnStartServer').style.display = 'inline-block';
+  document.getElementById('btnStartBrowser').style.display = 'inline-block';
+  document.getElementById('btnStop').style.display = 'none';
+}
+
+function updateBrowserStabilizer(label, conf) {
+  const N = parseInt(document.getElementById('nRange').value, 10);
+  const tau = parseFloat(document.getElementById('tauRange').value);
+  if (conf < tau) { candidate = null; streak = 0; return 0; }
   if (label === candidate) streak++;
   else { candidate = label; streak = 1; }
-
   const pct = Math.min(100, (streak / N) * 100);
-  document.getElementById('stabBar').style.width = pct + '%';
-
   if (streak >= N) {
-    if (label === 'nothing') {
-      lastCommitted = null;
-    } else if (label !== lastCommitted) {
+    if (label === 'nothing') lastCommitted = null;
+    else if (label !== lastCommitted) {
       if (label === 'space') composedText += " ";
       else if (label === 'del') composedText = composedText.slice(0, -1);
       else composedText += label;
       lastCommitted = label;
-      renderText();
+      renderText(composedText);
     }
   }
+  return pct;
 }
 
-function drawOverlay(data) {
+function drawBrowserOverlay(data) {
   const video = document.getElementById('webcam');
   const canvas = document.getElementById('overlay');
   canvas.width = video.clientWidth || 640;
-  canvas.height = video.clientHeight || 400;
+  canvas.height = video.clientHeight || 480;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   const model = document.getElementById('modelSelect').value;
   const flipInput = document.getElementById('flipInput').checked;
-
   if (model === 'mobilenet') {
     const side = Math.min(canvas.width, canvas.height) * 0.65;
     const x1 = (canvas.width - side) / 2;
@@ -430,9 +830,6 @@ function drawOverlay(data) {
     ctx.strokeStyle = '#10b981';
     ctx.lineWidth = 3;
     ctx.strokeRect(x1, y1, side, side);
-    ctx.fillStyle = '#a7f3d0';
-    ctx.font = '14px Segoe UI';
-    ctx.fillText('Posisikan tangan di dalam kotak ROI', x1, y1 - 8);
   } else if (data && data.landmarks_2d) {
     const pts = data.landmarks_2d.map(([x, y]) => [
       (flipInput ? x : (1.0 - x)) * canvas.width,
@@ -441,79 +838,43 @@ function drawOverlay(data) {
     ctx.strokeStyle = '#4ade80';
     ctx.lineWidth = 2.5;
     for (const [a, b] of HAND_CONNECTIONS) {
-      ctx.beginPath();
-      ctx.moveTo(pts[a][0], pts[a][1]);
-      ctx.lineTo(pts[b][0], pts[b][1]);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pts[a][0], pts[a][1]); ctx.lineTo(pts[b][0], pts[b][1]); ctx.stroke();
     }
     pts.forEach(([px, py], i) => {
-      ctx.beginPath();
-      ctx.arc(px, py, i === 0 ? 5.5 : 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = i === 0 ? '#facc15' : '#ffffff';
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(px, py, i === 0 ? 5.5 : 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = i === 0 ? '#facc15' : '#ffffff'; ctx.fill();
     });
   }
 }
 
-async function loopWebcam() {
-  if (!running) return;
+async function loopBrowserWebcam() {
+  if (mode !== 'browser') return;
   const video = document.getElementById('webcam');
   if (video.readyState >= 2 && !busy) {
     busy = true;
     try {
       capCanvas.width = 480;
-      capCanvas.height = Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * 480) || 300;
-      const ctx = capCanvas.getContext('2d');
-      ctx.drawImage(video, 0, 0, capCanvas.width, capCanvas.height);
+      capCanvas.height = Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * 480) || 360;
+      capCanvas.getContext('2d').drawImage(video, 0, 0, capCanvas.width, capCanvas.height);
       const b64 = capCanvas.toDataURL('image/jpeg', 0.8);
-      const model = document.getElementById('modelSelect').value;
-      const flip = document.getElementById('flipInput').checked;
-
       const resp = await fetch('/api/predict_frame', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: b64, model, flip })
+        body: JSON.stringify({
+          image: b64,
+          model: document.getElementById('modelSelect').value,
+          flip: document.getElementById('flipInput').checked
+        })
       });
       if (resp.ok) {
         const data = await resp.json();
-        const lblEl = document.getElementById('predLabel');
-        lblEl.textContent = data.label;
-        lblEl.className = 'big-letter' + (data.label === 'nothing' ? ' nothing' : '');
-        document.getElementById('predMeta').textContent =
-          `Confidence: ${(data.confidence * 100).toFixed(1)}% | Latency: ${data.latency_ms} ms`;
-        document.getElementById('top3Box').innerHTML = data.top3
-          .map((t, i) => `<div class="top3-row"><span>${i+1}. <b>${t.label}</b></span><span>${(t.prob*100).toFixed(1)}%</span></div>`)
-          .join('');
-        updateStabilizer(data.label, data.confidence);
-        drawOverlay(data);
+        const pct = updateBrowserStabilizer(data.label, data.confidence);
+        updatePredUI(data, pct);
+        drawBrowserOverlay(data);
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      busy = false;
-    }
+    } catch (e) {} finally { busy = false; }
   }
-  setTimeout(loopWebcam, 110);
-}
-
-async function startWebcam() {
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 400 }, audio: false });
-    document.getElementById('webcam').srcObject = stream;
-    running = true;
-    document.getElementById('btnStart').style.display = 'none';
-    document.getElementById('btnStop').style.display = 'inline-block';
-    loopWebcam();
-  } catch (err) {
-    alert('Gagal membuka webcam: ' + err.message);
-  }
-}
-
-function stopWebcam() {
-  running = false;
-  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-  document.getElementById('btnStart').style.display = 'inline-block';
-  document.getElementById('btnStop').style.display = 'none';
+  setTimeout(loopBrowserWebcam, 110);
 }
 
 async function handleUpload(ev) {
@@ -585,5 +946,5 @@ def index():
 
 
 if __name__ == "__main__":
-    print("Starting ASL Alphabet Translator Web App at http://127.0.0.1:8000 ...")
+    print("Starting ASL Alphabet Translator Web App at http://localhost:8000 ...")
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
