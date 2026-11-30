@@ -1,0 +1,23 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+
+# Raw Kaggle dataset (do not upload 87,000 images; download from Kaggle)
+archive/
+asl_alphabet_train/
+asl_alphabet_test/
+dataset_final/

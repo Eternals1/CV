@@ -1,0 +1,191 @@
+{
+  "samples_per_class": 50,
+  "total_sampled_images": 1400,
+  "trials": [
+    {
+      "name": "default_200px_conf0.5",
+      "upscale_to": null,
+      "min_conf": 0.5,
+      "samples": 1400,
+      "detection_rate": 0.8743,
+      "failure_rate": 0.1257,
+      "elapsed_sec": 14.77,
+      "handedness_counts": {
+        "Right": 1155,
+        "Left": 69
+      },
+      "lowest_5_classes": [
+        [
+          "N",
+          0.52
+        ],
+        [
+          "M",
+          0.64
+        ],
+        [
+          "del",
+          0.72
+        ],
+        [
+          "space",
+          0.78
+        ],
+        [
+          "B",
+          0.8
+        ]
+      ]
+    },
+    {
+      "name": "upscale_400px_conf0.5",
+      "upscale_to": 400,
+      "min_conf": 0.5,
+      "samples": 1400,
+      "detection_rate": 0.8507,
+      "failure_rate": 0.1493,
+      "elapsed_sec": 16.6,
+      "handedness_counts": {
+        "Right": 1120,
+        "Left": 71
+      },
+      "lowest_5_classes": [
+        [
+          "N",
+          0.46
+        ],
+        [
+          "M",
+          0.56
+        ],
+        [
+          "space",
+          0.66
+        ],
+        [
+          "del",
+          0.68
+        ],
+        [
+          "B",
+          0.78
+        ]
+      ]
+    },
+    {
+      "name": "upscale_400px_conf0.3",
+      "upscale_to": 400,
+      "min_conf": 0.3,
+      "samples": 1400,
+      "detection_rate": 0.8879,
+      "failure_rate": 0.1121,
+      "elapsed_sec": 17.12,
+      "handedness_counts": {
+        "Right": 1158,
+        "Left": 85
+      },
+      "lowest_5_classes": [
+        [
+          "N",
+          0.56
+        ],
+        [
+          "M",
+          0.68
+        ],
+        [
+          "C",
+          0.8
+        ],
+        [
+          "del",
+          0.8
+        ],
+        [
+          "space",
+          0.8
+        ]
+      ]
+    },
+    {
+      "name": "upscale_400px_conf0.2",
+      "upscale_to": 400,
+      "min_conf": 0.2,
+      "samples": 1400,
+      "detection_rate": 0.905,
+      "failure_rate": 0.095,
+      "elapsed_sec": 16.34,
+      "handedness_counts": {
+        "Right": 1177,
+        "Left": 90
+      },
+      "lowest_5_classes": [
+        [
+          "N",
+          0.6
+        ],
+        [
+          "M",
+          0.76
+        ],
+        [
+          "C",
+          0.82
+        ],
+        [
+          "B",
+          0.84
+        ],
+        [
+          "E",
+          0.86
+        ]
+      ]
+    }
+  ],
+  "selected_config": {
+    "name": "upscale_400px_conf0.2",
+    "upscale_to": 400,
+    "min_conf": 0.2
+  },
+  "selected_detection_rate": 0.905,
+  "selected_failure_rate": 0.095,
+  "full_extraction": {
+    "extraction_elapsed_sec": 714.88,
+    "min_conf": 0.2,
+    "upscale_to": 400,
+    "handedness_counts": {
+      "Left": 4844,
+      "Right": 57528
+    },
+    "subsets": {
+      "train": {
+        "total": 55100,
+        "non_nothing_total": 53200,
+        "non_nothing_detected": 48200,
+        "non_nothing_detection_rate": 0.906,
+        "non_nothing_failure_rate": 0.094,
+        "nothing_total": 1900,
+        "nothing_false_positives": 25
+      },
+      "val": {
+        "total": 13050,
+        "non_nothing_total": 12600,
+        "non_nothing_detected": 9704,
+        "non_nothing_detection_rate": 0.7702,
+        "non_nothing_failure_rate": 0.2298,
+        "nothing_total": 450,
+        "nothing_false_positives": 0
+      },
+      "test": {
+        "total": 13050,
+        "non_nothing_total": 12600,
+        "non_nothing_detected": 4441,
+        "non_nothing_detection_rate": 0.3525,
+        "non_nothing_failure_rate": 0.6475,
+        "nothing_total": 450,
+        "nothing_false_positives": 2
+      }
+    }
+  }
+}
